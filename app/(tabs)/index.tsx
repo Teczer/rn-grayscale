@@ -33,6 +33,10 @@ vec4 main(vec2 xy) {
 }
 `;
 
+// Choisis la taille d'affichage (par exemple 350x500)
+const CANVAS_WIDTH = 350;
+const CANVAS_HEIGHT = 500;
+
 export default function TabOneScreen() {
   const [loading, setLoading] = useState(false);
   const [imageUri, setImageUri] = useState<string | null>(null);
@@ -141,18 +145,43 @@ export default function TabOneScreen() {
       {imageUri && skiaImage && (
         <View style={{ alignItems: 'center', marginTop: 20 }}>
           <Text style={{ fontWeight: 'bold', marginBottom: 8 }}>Aperçu avec filtre :</Text>
-          <Canvas ref={canvasRef} style={{ height: 500, width: 500 }}>
+          <Canvas ref={canvasRef} style={{ height: CANVAS_HEIGHT, width: CANVAS_WIDTH }}>
             {skiaImage &&
               (() => {
                 const shader = Skia.RuntimeEffect.Make(SHADER_SRC)!;
                 const paint = Skia.Paint();
+
+                // Taille réelle de l'image
+                const imgW = skiaImage.width();
+                const imgH = skiaImage.height();
+
+                // Calcul du scale pour "contain"
+                const scale = Math.min(CANVAS_WIDTH / imgW, CANVAS_HEIGHT / imgH);
+                const drawW = imgW * scale;
+                const drawH = imgH * scale;
+                const offsetX = (CANVAS_WIDTH - drawW) / 2;
+                const offsetY = (CANVAS_HEIGHT - drawH) / 2;
+
+                // Matrice de transformation pour que le shader sample l'image en "contain"
+                const matrix = Skia.Matrix();
+                matrix.postScale(drawW / imgW, drawH / imgH);
+
                 paint.setShader(
                   shader.makeShaderWithChildren(
-                    [intensity], // ou [1 - intensity] si tu veux inverser le sens du slider
-                    [skiaImage.makeShaderOptions(TileMode.Clamp, TileMode.Clamp, FilterMode.Linear, MipmapMode.None)],
+                    [intensity],
+                    [
+                      skiaImage.makeShaderOptions(
+                        TileMode.Clamp,
+                        TileMode.Clamp,
+                        FilterMode.Linear,
+                        MipmapMode.None,
+                        matrix,
+                      ),
+                    ],
                   ),
                 );
-                return <Rect x={0} y={0} width={500} height={500} paint={paint} />;
+
+                return <Rect x={offsetX} y={offsetY} width={drawW} height={drawH} paint={paint} />;
               })()}
           </Canvas>
           <Text>Intensité du filtre : {Math.round(intensity * 100)}</Text>
