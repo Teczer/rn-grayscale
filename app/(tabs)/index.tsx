@@ -4,25 +4,50 @@ import { PDFDocument } from 'pdf-lib';
 import Share from 'react-native-share';
 import React, { useState } from 'react';
 import * as ImagePicker from 'expo-image-picker';
-import getBase64Grayscale from 'react-native-grayscale';
-import * as ImageManipulator from 'expo-image-manipulator';
-import { View, Text, Button, ActivityIndicator, Alert, ScrollView, Image } from 'react-native';
+import Slider from '@react-native-community/slider';
+import { View, Text, Button, ActivityIndicator, Alert, ScrollView, Image as RNImage } from 'react-native';
+import {
+  Canvas,
+  useImage,
+  useCanvasRef,
+  Skia,
+  TileMode,
+  FilterMode,
+  MipmapMode,
+  Rect,
+} from '@shopify/react-native-skia';
 
 global.Buffer = global.Buffer || Buffer;
 
+const SHADER_SRC = `
+uniform shader image;
+uniform float intensity; // 0 = gris doux, 1 = noir/blanc pur
+vec4 main(vec2 xy) {
+    vec4 texColor = image.eval(xy).rgba;
+    float gray = dot(texColor.rgb, vec3(0.299, 0.587, 0.114));
+    // Interpolation entre gris doux et noir/blanc pur
+    float threshold = 0.5;
+    float bw = mix(gray, step(threshold, gray), intensity);
+    texColor.rgb = vec3(bw);
+    return texColor;
+}
+`;
+
 export default function TabOneScreen() {
   const [loading, setLoading] = useState(false);
-  const [image, setImage] = useState<string | null>(null); // URI locale
-  const [base64, setBase64] = useState<string | null>(null); // base64 couleur
-  const [bwBase64, setBwBase64] = useState<string | null>(null); // base64 noir et blanc
+  const [imageUri, setImageUri] = useState<string | null>(null);
+  const [bwBase64, setBwBase64] = useState<string | null>(null);
   const [pdfPath, setPdfPath] = useState<string | null>(null);
+  const [intensity, setIntensity] = useState(0.5);
 
-  // 1. Sélection d'une image, redimensionnement et conversion en base64
+  const skiaImage = useImage(imageUri || undefined);
+  const canvasRef = useCanvasRef();
+
+  // Sélection d'une image
   const pickImage = async () => {
     setPdfPath(null);
     setBwBase64(null);
-    setBase64(null);
-    setImage(null);
+    setImageUri(null);
 
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (status !== 'granted') {
@@ -32,42 +57,32 @@ export default function TabOneScreen() {
 
     const res = await ImagePicker.launchImageLibraryAsync({
       base64: false,
-      mediaTypes: ['images'],
+      mediaTypes: ImagePicker.MediaTypeOptions.Images,
       quality: 1,
     });
 
     if (!res.canceled && res.assets && res.assets.length > 0) {
       let uri = res.assets[0].uri;
-
-      // Redimensionne l'image si trop grande (max 1000px de large)
-      const manipResult = await ImageManipulator.manipulateAsync(uri, [{ resize: { width: 1000 } }], {
-        compress: 1,
-        format: ImageManipulator.SaveFormat.JPEG,
-      });
-      setImage(manipResult.uri);
-
-      const filePath = manipResult.uri.replace('file://', '');
-      const fileBase64 = await RNFS.readFile(filePath, 'base64');
-      setBase64(fileBase64);
+      setImageUri(uri);
     }
   };
 
-  // 2. Appliquer le filtre noir et blanc (conversion base64)
-  const applyBW = async () => {
-    if (!base64) return;
+  // Appliquer le filtre et obtenir le base64 pour l'export
+  const exportFilteredImage = async () => {
+    if (!canvasRef.current) return;
     setLoading(true);
     try {
-      // Ajoute le préfixe si besoin
-      const base64WithPrefix = base64.startsWith('data:image') ? base64 : `data:image/jpeg;base64,${base64}`;
-      const bw = await getBase64Grayscale(base64WithPrefix);
-      setBwBase64(bw);
+      const image = await canvasRef.current.makeImageSnapshot();
+      const base64 = await image.encodeToBase64();
+      setBwBase64(base64);
+      Alert.alert('Succès', 'Image filtrée prête pour le PDF !');
     } catch (e) {
       Alert.alert('Erreur', "Impossible d'appliquer le filtre noir et blanc");
     }
     setLoading(false);
   };
 
-  // 3. Générer le PDF à partir de l'image noir et blanc (base64)
+  // Générer le PDF à partir de l'image noir et blanc (base64)
   const generatePDF = async () => {
     if (!bwBase64) {
       Alert.alert('Erreur', 'Aucune image noir et blanc');
@@ -75,39 +90,9 @@ export default function TabOneScreen() {
     }
     try {
       setLoading(true);
-      // Détecte le format réel du buffer
-      let cleanBase64 = bwBase64;
-      let isPng = false;
-      if (bwBase64.startsWith('data:image/png')) {
-        cleanBase64 = bwBase64.replace(/^data:image\/png;base64,/, '');
-        isPng = true;
-      } else if (bwBase64.startsWith('data:image/jpeg') || bwBase64.startsWith('data:image/jpg')) {
-        cleanBase64 = bwBase64.replace(/^data:image\/jpe?g;base64,/, '');
-        isPng = false;
-      } else {
-        // Fallback: tente JPEG
-        cleanBase64 = bwBase64.replace(/^data:image\/\w+;base64,/, '');
-        isPng = false;
-      }
-
-      const buffer = Buffer.from(cleanBase64, 'base64');
-      // Détection réelle par header
-      if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
-        isPng = true;
-      }
-      if (buffer[0] === 0xff && buffer[1] === 0xd8) {
-        isPng = false;
-      }
-
+      const buffer = Buffer.from(bwBase64, 'base64');
       const pdfDoc = await PDFDocument.create();
-      let imageEmbed;
-      if (isPng) {
-        imageEmbed = await pdfDoc.embedPng(buffer);
-      } else {
-        imageEmbed = await pdfDoc.embedJpg(buffer);
-      }
-
-      // Format A4 (en points) : 595 x 842
+      const imageEmbed = await pdfDoc.embedPng(buffer);
       const page = pdfDoc.addPage([595, 842]);
       const scale = Math.min(595 / imageEmbed.width, 842 / imageEmbed.height);
       const imgWidth = imageEmbed.width * scale;
@@ -136,6 +121,7 @@ export default function TabOneScreen() {
     }
   };
 
+  // Affichage du canvas Skia avec shader
   return (
     <ScrollView
       contentContainerStyle={{
@@ -148,22 +134,46 @@ export default function TabOneScreen() {
     >
       <Text style={{ color: '#222', fontSize: 24, fontWeight: 'bold' }}>Ordonnance → SCOR</Text>
       <Text style={{ color: '#222', fontFamily: 'monospace', fontSize: 12, marginTop: 8, textAlign: 'center' }}>
-        Sélectionne une photo d'ordonnance, applique le filtre noir et blanc (réel), puis génère un PDF SCOR.
+        Sélectionne une photo d'ordonnance, règle l'intensité du filtre noir et blanc, puis génère un PDF SCOR.
       </Text>
       <View style={{ backgroundColor: '#eee', height: 1, marginVertical: 24, width: '80%' }} />
       <Button title="Sélectionner une photo" onPress={pickImage} />
-      {image && (
+      {imageUri && skiaImage && (
         <View style={{ alignItems: 'center', marginTop: 20 }}>
-          <Text style={{ fontWeight: 'bold', marginBottom: 8 }}>Aperçu couleur :</Text>
-          <Image source={{ uri: image }} style={{ borderRadius: 8, height: 200, marginBottom: 10, width: 140 }} />
-          <Button title="Appliquer le filtre noir et blanc" onPress={applyBW} />
+          <Text style={{ fontWeight: 'bold', marginBottom: 8 }}>Aperçu avec filtre :</Text>
+          <Canvas ref={canvasRef} style={{ height: 500, width: 500 }}>
+            {skiaImage &&
+              (() => {
+                const shader = Skia.RuntimeEffect.Make(SHADER_SRC)!;
+                const paint = Skia.Paint();
+                paint.setShader(
+                  shader.makeShaderWithChildren(
+                    [intensity], // ou [1 - intensity] si tu veux inverser le sens du slider
+                    [skiaImage.makeShaderOptions(TileMode.Clamp, TileMode.Clamp, FilterMode.Linear, MipmapMode.None)],
+                  ),
+                );
+                return <Rect x={0} y={0} width={500} height={500} paint={paint} />;
+              })()}
+          </Canvas>
+          <Text>Intensité du filtre : {Math.round(intensity * 100)}</Text>
+          <Slider
+            style={{ height: 40, width: 200 }}
+            minimumValue={0}
+            maximumValue={1}
+            step={0.01}
+            value={intensity}
+            onValueChange={setIntensity}
+            minimumTrackTintColor="#1976D2"
+            maximumTrackTintColor="#d3d3d3"
+          />
+          <Button title="Valider l'intensité et préparer l'image pour le PDF" onPress={exportFilteredImage} />
         </View>
       )}
       {bwBase64 && (
         <View style={{ alignItems: 'center', marginTop: 20 }}>
-          <Text style={{ fontWeight: 'bold', marginBottom: 8 }}>Aperçu noir et blanc (réel exporté) :</Text>
-          <Image
-            source={{ uri: `data:image/jpeg;base64,${bwBase64}` }}
+          <Text style={{ fontWeight: 'bold', marginBottom: 8 }}>Aperçu noir et blanc (pour export) :</Text>
+          <RNImage
+            source={{ uri: `data:image/png;base64,${bwBase64}` }}
             style={{ borderRadius: 8, height: 200, marginBottom: 10, width: 140 }}
           />
           <Button title="Générer le PDF SCOR" onPress={generatePDF} />
